@@ -1,38 +1,71 @@
+
 import {
   collection,
-  query,
-  where,
-  orderBy,
-  limit,
   getDocs,
+  limit,
+  orderBy,
+  query,
   startAfter,
+  where,
+  type DocumentData,
   type QueryConstraint,
   type QueryDocumentSnapshot,
-  type DocumentData,
 } from "firebase/firestore";
+
 import { db } from "@/lib/firebase";
-import type { SearchResult, SearchOptions, Suggestion, SmartSuggestion } from "@shared/schema";
+
+import type {
+  SearchResult,
+  SearchOptions,
+  Suggestion,
+  SmartSuggestion,
+} from "@shared/schema";
+
 import { getTrendingSearches } from "@/services/searchAnalyticsService";
+
+// ============================================================
+// CONFIGURATION
+// ============================================================
 
 const SEARCH_INDEX_COLLECTION = "searchIndex";
 const CATEGORIES_COLLECTION = "categories";
+
 const RECENT_SEARCHES_KEY = "pakCart_recentSearches";
+
 const MAX_RECENT_SEARCHES = 5;
+const DEFAULT_PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 50;
+
+const MAX_QUERY_LENGTH = 100;
+const MAX_SUGGESTION_RESULTS = 30;
+const MAX_SMART_RESULTS = 8;
+const MAX_CATEGORY_RESULTS = 100;
+
+const MIN_QUERY_LENGTH = 2;
+
+// ============================================================
+// TYPES
+// ============================================================
 
 interface RawIndexEntry {
   productId: string;
   name: string;
   nameLower: string;
   nameTokens: string[];
+
   categoryName: string;
   categorySlug: string;
   parentCategoryName: string;
+
   price: number;
   primaryImage: string;
   slug: string;
+
   labels: string[];
+
   inStock: boolean;
   active: boolean;
+
   rating: number;
   reviewCount: number;
   searchScore: number;
@@ -43,78 +76,348 @@ export interface PagedSearchResult {
   cursor: QueryDocumentSnapshot<DocumentData> | null;
 }
 
-function getLongestWord(words: string[]): string {
-  return words.reduce((a, b) => (a.length >= b.length ? a : b), "");
+interface ScoredProduct {
+  result: SearchResult;
+  score: number;
 }
 
+interface CategorySuggestion {
+  text: string;
+  type: "category";
+  slug: string;
+}
+
+// ============================================================
+// TEXT NORMALIZATION
+// ============================================================
+
+/**
+ * Normalize search input consistently.
+ *
+ * Examples:
+ * "  SMART-WATCH " -> "smart watch"
+ * "Café" -> "cafe"
+ *
+ * Unicode letters and numbers are preserved.
+ */
+export function normalizeSearchQuery(raw: string): string {
+  if (typeof raw !== "string") {
+    return "";
+  }
+
+  return raw
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, MAX_QUERY_LENGTH);
+}
+
+/**
+ * Split normalized input into search words.
+ */
+function getQueryWords(value: string): string[] {
+  return value
+    .split(/\s+/)
+    .filter((word) => word.length >= MIN_QUERY_LENGTH);
+}
+
+/**
+ * Select the longest word as the Firestore search anchor.
+ *
+ * This reduces unnecessary candidate documents.
+ */
+function getLongestWord(words: string[]): string {
+  return words.reduce(
+    (longest, current) =>
+      current.length > longest.length
+        ? current
+        : longest,
+    ""
+  );
+}
+
+// ============================================================
+// QUERY VARIANTS
+// ============================================================
+
+/**
+ * Generate basic singular/plural variants.
+ *
+ * Firestore array-contains-any supports at most
+ * 10 comparison values.
+ */
+function buildWordVariants(word: string): string[] {
+  if (!word) return [];
+
+  const variants = new Set<string>([word]);
+
+  if (word.length > 3 && word.endsWith("ies")) {
+    variants.add(word.slice(0, -3) + "y");
+  }
+
+  if (word.length > 3 && word.endsWith("es")) {
+    variants.add(word.slice(0, -2));
+  }
+
+  if (word.length > 2 && word.endsWith("s")) {
+    variants.add(word.slice(0, -1));
+  }
+
+  if (!word.endsWith("s")) {
+    variants.add(word + "s");
+
+    if (
+      word.endsWith("ch") ||
+      word.endsWith("sh") ||
+      word.endsWith("x") ||
+      word.endsWith("s")
+    ) {
+      variants.add(word + "es");
+    }
+  }
+
+  return Array.from(variants).slice(0, 10);
+}
+
+// ============================================================
+// DATA VALIDATION
+// ============================================================
+
+function isValidIndexEntry(
+  data: DocumentData
+): data is RawIndexEntry {
+  return (
+    typeof data.productId === "string" &&
+    typeof data.name === "string" &&
+    typeof data.slug === "string" &&
+    Array.isArray(data.nameTokens) &&
+    data.nameTokens.every(
+      (token: unknown) => typeof token === "string"
+    ) &&
+    typeof data.price === "number" &&
+    Number.isFinite(data.price) &&
+    typeof data.active === "boolean"
+  );
+}
+
+function normalizeNumber(
+  value: unknown,
+  fallback = 0
+): number {
+  const number = Number(value);
+
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.filter(
+    (item): item is string =>
+      typeof item === "string"
+  );
+}
+
+function normalizePageSize(value?: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_PAGE_SIZE;
+  }
+
+  return Math.min(
+    Math.max(Math.floor(value!), 1),
+    MAX_PAGE_SIZE
+  );
+}
+
+// ============================================================
+// MATCHING AND RELEVANCE
+// ============================================================
+
+/**
+ * Count how many query words match indexed tokens.
+ *
+ * Every query word must match for a full product result.
+ */
+function countMatchedKeywords(
+  nameTokens: string[],
+  queryWords: string[]
+): number {
+  return queryWords.filter((word) =>
+    nameTokens.some(
+      (token) =>
+        token === word ||
+        token.startsWith(word)
+    )
+  ).length;
+}
+
+/**
+ * Check whether every search word exists in the index.
+ */
+function matchesAllQueryWords(
+  nameTokens: string[],
+  queryWords: string[]
+): boolean {
+  return (
+    queryWords.length > 0 &&
+    countMatchedKeywords(nameTokens, queryWords) ===
+      queryWords.length
+  );
+}
+
+/**
+ * Calculate a query-specific relevance score.
+ *
+ * This is returned as metadata. Firestore's server-side
+ * ordering remains authoritative for pagination.
+ */
 function computeRelevanceScore(
-  entry: Pick<RawIndexEntry, "searchScore" | "nameLower" | "nameTokens">,
+  entry: RawIndexEntry,
   queryLower: string,
   queryWords: string[]
 ): number {
-  let score = entry.searchScore;
+  let score = normalizeNumber(entry.searchScore);
 
-  if (entry.nameLower === queryLower) score += 100;
-  else if (entry.nameLower.startsWith(queryLower)) score += 50;
+  const name = normalizeSearchQuery(entry.name);
 
-  for (const word of queryWords) {
-    if (entry.nameTokens.includes(word)) score += 10;
+  if (name === queryLower) {
+    score += 1000;
+  } else if (name.startsWith(queryLower)) {
+    score += 500;
+  } else if (name.includes(queryLower)) {
+    score += 250;
+  }
+
+  const matchedWords = countMatchedKeywords(
+    entry.nameTokens,
+    queryWords
+  );
+
+  score += matchedWords * 30;
+
+  if (entry.inStock) score += 10;
+
+  if (
+    Array.isArray(entry.labels) &&
+    entry.labels.includes("Best Seller")
+  ) {
+    score += 5;
   }
 
   return score;
 }
 
-function countMatchedKeywords(nameTokens: string[], queryWords: string[]): number {
-  return queryWords.filter((word) =>
-    nameTokens.some((token) => token === word || token.startsWith(word))
-  ).length;
+/**
+ * Convert Firestore index data into the existing result schema.
+ */
+function toSearchResult(
+  data: RawIndexEntry,
+  queryLower: string,
+  queryWords: string[]
+): SearchResult {
+  return {
+    productId: data.productId,
+    name: data.name,
+    slug: data.slug,
+
+    price: normalizeNumber(data.price),
+
+    primaryImage:
+      typeof data.primaryImage === "string"
+        ? data.primaryImage
+        : "",
+
+    categoryName:
+      typeof data.categoryName === "string"
+        ? data.categoryName
+        : "",
+
+    categorySlug:
+      typeof data.categorySlug === "string"
+        ? data.categorySlug
+        : "",
+
+    rating: normalizeNumber(data.rating),
+
+    reviewCount: normalizeNumber(data.reviewCount),
+
+    labels: normalizeStringArray(data.labels),
+
+    inStock: data.inStock === true,
+
+    relevanceScore: computeRelevanceScore(
+      data,
+      queryLower,
+      queryWords
+    ),
+  };
 }
 
-function getKeywordTier(matchCount: number): number {
-  if (matchCount >= 5) return 1;
-  if (matchCount >= 3) return 2;
-  return 3;
+// ============================================================
+// FIRESTORE SEARCH QUERY
+// ============================================================
+
+function getSearchOrder(
+  sortBy: SearchOptions["sortBy"]
+): QueryConstraint {
+  switch (sortBy) {
+    case "price_asc":
+      return orderBy("price", "asc");
+
+    case "price_desc":
+      return orderBy("price", "desc");
+
+    case "rating":
+      return orderBy("rating", "desc");
+
+    case "newest":
+      // The current SearchIndexEntry schema does not
+      // contain createdAt. Use searchScore as a fallback.
+      return orderBy("searchScore", "desc");
+
+    case "relevance":
+    default:
+      return orderBy("searchScore", "desc");
+  }
 }
 
-function sanitizeQuery(raw: string): string {
-  return raw
-    .trim()
-    .replace(/[<>{}[\]\\^`|]/g, "")
-    .substring(0, 100);
-}
+// ============================================================
+// 1. SEARCH PRODUCTS
+// ============================================================
 
 /**
- * Build plural/singular variants for a single token word.
- * Used to widen the Firestore array-contains-any search so that
- * e.g. "bags" matches products whose nameTokens contain "bag",
- * and "watch" matches products with "watches".
+ * Search products and return a simple result array.
  */
-function buildWordVariants(word: string): string[] {
-  const v = new Set<string>([word]);
-
-  if (word.endsWith("es") && word.length > 3) {
-    v.add(word.slice(0, -2)); // "watches" → "watch"
-    v.add(word.slice(0, -1)); // "watches" → "watche" (edge-case singulars)
-  }
-  if (word.endsWith("s") && word.length > 2) {
-    v.add(word.slice(0, -1)); // "bags" → "bag"
-  }
-  if (!word.endsWith("s")) {
-    v.add(word + "s");  // "bag" → "bags"
-    v.add(word + "es"); // "watch" → "watches"
-  }
-
-  return [...v].slice(0, 10); // Firestore array-contains-any max is 10
-}
-
 export async function searchProducts(
   rawQuery: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-  const { results } = await searchProductsPage(rawQuery, { ...options, pageSize: options.limit ?? 20 });
-  return results;
+  const result = await searchProductsPage(
+    rawQuery,
+    {
+      ...options,
+      pageSize: options.limit ?? DEFAULT_PAGE_SIZE,
+    }
+  );
+
+  return result.results;
 }
 
+// ============================================================
+// 2. PAGINATED PRODUCT SEARCH
+// ============================================================
+
+/**
+ * Search products with reliable Firestore cursor pagination.
+ *
+ * IMPORTANT:
+ * Results retain Firestore's query order.
+ * Do not reorder the returned results in JavaScript,
+ * otherwise the cursor will no longer represent that order.
+ */
 export async function searchProductsPage(
   rawQuery: string,
   options: SearchOptions & {
@@ -123,345 +426,721 @@ export async function searchProductsPage(
   } = {}
 ): Promise<PagedSearchResult> {
   const {
-    pageSize = 20,
+    pageSize: requestedPageSize = DEFAULT_PAGE_SIZE,
     sortBy = "relevance",
     categorySlug,
     minPrice,
     maxPrice,
     inStockOnly = false,
-    cursor,
+    cursor = null,
   } = options;
 
-  const queryLower = sanitizeQuery(rawQuery).toLowerCase();
-  if (!queryLower) return { results: [], cursor: null };
+  const pageSize = normalizePageSize(requestedPageSize);
 
-  const queryWords = queryLower.split(/\s+/).filter((w) => w.length > 0);
+  const queryLower = normalizeSearchQuery(rawQuery);
+
+  if (queryLower.length < MIN_QUERY_LENGTH) {
+    return {
+      results: [],
+      cursor: null,
+    };
+  }
+
+  const queryWords = getQueryWords(queryLower);
+
+  if (queryWords.length === 0) {
+    return {
+      results: [],
+      cursor: null,
+    };
+  }
+
   const anchorWord = getLongestWord(queryWords);
+
   const anchorVariants = buildWordVariants(anchorWord);
 
-  const baseConstraints: QueryConstraint[] = [
-    where("nameTokens", "array-contains-any", anchorVariants),
+  if (anchorVariants.length === 0) {
+    return {
+      results: [],
+      cursor: null,
+    };
+  }
+
+  const constraints: QueryConstraint[] = [
+    where(
+      "nameTokens",
+      "array-contains-any",
+      anchorVariants
+    ),
+
     where("active", "==", true),
   ];
 
   if (categorySlug) {
-    baseConstraints.push(where("categorySlug", "==", categorySlug));
+    constraints.push(
+      where("categorySlug", "==", categorySlug)
+    );
   }
-
-  if (sortBy === "price_asc") {
-    baseConstraints.push(orderBy("price", "asc"));
-  } else if (sortBy === "price_desc") {
-    baseConstraints.push(orderBy("price", "desc"));
-  } else {
-    baseConstraints.push(orderBy("searchScore", "desc"));
-  }
-
-  if (cursor) {
-    baseConstraints.push(startAfter(cursor));
-  }
-
-  baseConstraints.push(limit(pageSize * 5));
-
-  const q = query(collection(db, SEARCH_INDEX_COLLECTION), ...baseConstraints);
-  const snap = await getDocs(q);
-
-  let entries = snap.docs.map((d) => ({
-    doc: d,
-    data: d.data() as RawIndexEntry,
-  }));
 
   if (inStockOnly) {
-    entries = entries.filter(({ data }) => data.inStock);
+    constraints.push(
+      where("inStock", "==", true)
+    );
   }
 
-  if (minPrice !== undefined) {
-    entries = entries.filter(({ data }) => data.price >= minPrice);
-  }
-  if (maxPrice !== undefined) {
-    entries = entries.filter(({ data }) => data.price <= maxPrice);
-  }
+  constraints.push(getSearchOrder(sortBy));
 
-  const results: (SearchResult & { _doc: QueryDocumentSnapshot<DocumentData>; _keywordTier: number })[] =
-    entries.map(({ doc, data }) => {
-      const matchedCount = countMatchedKeywords(data.nameTokens, queryWords);
-      return {
-        _doc: doc,
-        _keywordTier: getKeywordTier(matchedCount),
-        productId: data.productId,
-        name: data.name,
-        slug: data.slug,
-        price: data.price,
-        primaryImage: data.primaryImage,
-        categoryName: data.categoryName,
-        categorySlug: data.categorySlug,
-        rating: data.rating,
-        reviewCount: data.reviewCount,
-        labels: data.labels,
-        inStock: data.inStock,
-        relevanceScore: computeRelevanceScore(data, queryLower, queryWords),
-      };
-    });
-
-  if (sortBy === "relevance") {
-    results.sort((a, b) => {
-      const tierDiff = a._keywordTier - b._keywordTier;
-      if (tierDiff !== 0) return tierDiff;
-      return b.relevanceScore - a.relevanceScore;
-    });
-  } else if (sortBy === "rating") {
-    results.sort((a, b) => {
-      const tierDiff = a._keywordTier - b._keywordTier;
-      if (tierDiff !== 0) return tierDiff;
-      return b.rating - a.rating;
-    });
+  if (cursor) {
+    constraints.push(startAfter(cursor));
   }
 
-  const pageResults = results.slice(0, pageSize);
-  const lastDoc =
-    pageResults.length === pageSize
-      ? pageResults[pageResults.length - 1]._doc
-      : null;
-
-  const cleanResults: SearchResult[] = pageResults.map(
-    ({ _doc: _unused, _keywordTier: _tier, ...rest }) => rest
+  // Fetch additional candidates because some will be
+  // removed by multi-keyword and price validation.
+  const scanLimit = Math.min(
+    pageSize * 5,
+    250
   );
 
-  return { results: cleanResults, cursor: lastDoc };
-}
+  constraints.push(limit(scanLimit));
 
-function buildQueryVariants(queryLower: string): Set<string> {
-  const variants = new Set<string>([queryLower]);
-  if (queryLower.endsWith("s") && queryLower.length > 2) {
-    variants.add(queryLower.slice(0, -1));
-  } else {
-    variants.add(queryLower + "s");
-  }
-  if (queryLower.endsWith("es") && queryLower.length > 3) {
-    variants.add(queryLower.slice(0, -2));
-  }
-  return variants;
-}
-
-function matchesQuery(text: string, variants: Set<string>): boolean {
-  const t = text.toLowerCase();
-  for (const v of variants) if (t.includes(v)) return true;
-  return false;
-}
-
-export async function getSuggestions(rawQuery: string): Promise<Suggestion[]> {
-  const queryLower = rawQuery.toLowerCase().trim();
-  if (queryLower.length < 2) return [];
-
-  const queryWords = queryLower.split(/\s+/).filter((w) => w.length > 0);
-  const anchorWord = getLongestWord(queryWords);
-  const anchorVariants = buildWordVariants(anchorWord);
-  const queryVariants = buildQueryVariants(queryLower);
-  const emptyDocs: QueryDocumentSnapshot<DocumentData>[] = [];
-
-  const indexQuery = query(
+  const searchQuery = query(
     collection(db, SEARCH_INDEX_COLLECTION),
-    where("nameTokens", "array-contains-any", anchorVariants),
+    ...constraints
+  );
+
+  const snapshot = await getDocs(searchQuery);
+
+  const results: SearchResult[] = [];
+
+  let lastProcessedDocument:
+    | QueryDocumentSnapshot<DocumentData>
+    | null = null;
+
+  for (const document of snapshot.docs) {
+    lastProcessedDocument = document;
+
+    const data = document.data();
+
+    if (!isValidIndexEntry(data)) {
+      continue;
+    }
+
+    if (
+      !matchesAllQueryWords(
+        data.nameTokens,
+        queryWords
+      )
+    ) {
+      continue;
+    }
+
+    const price = normalizeNumber(data.price);
+
+    if (
+      minPrice !== undefined &&
+      price < minPrice
+    ) {
+      continue;
+    }
+
+    if (
+      maxPrice !== undefined &&
+      price > maxPrice
+    ) {
+      continue;
+    }
+
+    results.push(
+      toSearchResult(
+        data,
+        queryLower,
+        queryWords
+      )
+    );
+
+    // Stop at the last returned document.
+    // Unprocessed documents will be fetched on the next page.
+    if (results.length >= pageSize) {
+      break;
+    }
+  }
+
+  const scannedAllDocuments =
+    lastProcessedDocument !== null &&
+    lastProcessedDocument.id ===
+      snapshot.docs[snapshot.docs.length - 1]?.id;
+
+  const queryMayHaveMore =
+    snapshot.docs.length === scanLimit;
+
+  const nextCursor =
+    lastProcessedDocument &&
+    (
+      results.length >= pageSize ||
+      (scannedAllDocuments && queryMayHaveMore)
+    )
+      ? lastProcessedDocument
+      : null;
+
+  return {
+    results,
+    cursor: nextCursor,
+  };
+}
+
+// ============================================================
+// 3. AUTOCOMPLETE SUGGESTIONS
+// ============================================================
+
+/**
+ * Generate product and category suggestions.
+ *
+ * Uses a limited number of Firestore reads.
+ */
+export async function getSuggestions(
+  rawQuery: string
+): Promise<Suggestion[]> {
+  const queryLower = normalizeSearchQuery(rawQuery);
+
+  if (queryLower.length < MIN_QUERY_LENGTH) {
+    return [];
+  }
+
+  const queryWords = getQueryWords(queryLower);
+
+  if (queryWords.length === 0) {
+    return [];
+  }
+
+  const anchorWord = getLongestWord(queryWords);
+
+  const anchorVariants = buildWordVariants(anchorWord);
+
+  if (!anchorVariants.length) {
+    return [];
+  }
+
+  const productQuery = query(
+    collection(db, SEARCH_INDEX_COLLECTION),
+
+    where(
+      "nameTokens",
+      "array-contains-any",
+      anchorVariants
+    ),
+
     where("active", "==", true),
+
     orderBy("searchScore", "desc"),
-    limit(30)
+
+    limit(MAX_SUGGESTION_RESULTS)
   );
 
   const categoryQuery = query(
     collection(db, CATEGORIES_COLLECTION),
-    limit(30)
+    limit(MAX_CATEGORY_RESULTS)
   );
 
-  const [indexSnap, categorySnap] = await Promise.all([
-    getDocs(indexQuery).catch(() => ({ docs: emptyDocs })),
-    getDocs(categoryQuery).catch(() => ({ docs: emptyDocs })),
-  ]);
+  const [productSnapshot, categorySnapshot] =
+    await Promise.all([
+      getDocs(productQuery).catch((error) => {
+        reportSearchError("getSuggestions.products", error);
+        return null;
+      }),
 
-  type ScoredSuggestion = Suggestion & { _score: number };
+      getDocs(categoryQuery).catch((error) => {
+        reportSearchError("getSuggestions.categories", error);
+        return null;
+      }),
+    ]);
 
-  const productSuggestions: Suggestion[] = (
-    indexSnap.docs
-      .map((d): ScoredSuggestion | null => {
-        const data = d.data() as RawIndexEntry;
-        const name: string = data.name ?? "";
-        if (!matchesQuery(name, queryVariants)) return null;
-        const isBestSeller = Array.isArray(data.labels) && data.labels.includes("Best Seller");
-        const score =
-          computeRelevanceScore(data, queryLower, queryWords) +
-          (isBestSeller ? 50 : 0) +
-          (data.inStock ? 20 : 0);
-        return {
-          text: name,
-          type: "product" as const,
-          slug: data.slug,
-          image: data.primaryImage ?? "",
-          _score: score,
-        };
-      })
-      .filter((s): s is ScoredSuggestion => s !== null)
-      .sort((a, b) => b._score - a._score)
-      .slice(0, 5)
-      .map(({ _score: _s, ...s }) => s)
+  const productSuggestions: ScoredProduct[] = [];
+
+  for (const document of productSnapshot?.docs ?? []) {
+    const data = document.data();
+
+    if (!isValidIndexEntry(data)) continue;
+
+    if (
+      !matchesAllQueryWords(
+        data.nameTokens,
+        queryWords
+      )
+    ) {
+      continue;
+    }
+
+    const result = toSearchResult(
+      data,
+      queryLower,
+      queryWords
+    );
+
+    productSuggestions.push({
+      result,
+      score: result.relevanceScore,
+    });
+  }
+
+  // Suggestion ranking is independent of paginated results,
+  // so local sorting is safe here.
+  productSuggestions.sort(
+    (a, b) => b.score - a.score
   );
 
-  const categorySuggestions: Suggestion[] = categorySnap.docs
-    .filter((d) => matchesQuery(d.data().name ?? "", queryVariants))
-    .map((d) => {
-      const data = d.data();
-      return {
-        text: data.name as string,
-        type: "category" as const,
-        slug: data.slug as string,
-      };
+  const products: Suggestion[] = productSuggestions
+    .slice(0, 5)
+    .map(({ result }) => ({
+      text: result.name,
+      type: "product",
+      slug: result.slug,
+      image: result.primaryImage,
+    }));
+
+  const categories: CategorySuggestion[] = (
+    categorySnapshot?.docs ?? []
+  )
+    .filter((document) => {
+      const name = normalizeSearchQuery(
+        String(document.data().name ?? "")
+      );
+
+      return (
+        name.length > 0 &&
+        queryWords.every((word) =>
+          name.includes(word)
+        )
+      );
     })
-    .slice(0, 3);
+    .slice(0, 3)
+    .map((document) => {
+      const data = document.data();
 
-  return [...productSuggestions, ...categorySuggestions].slice(0, 7);
+      return {
+        text: String(data.name ?? ""),
+        type: "category" as const,
+        slug: String(data.slug ?? ""),
+      };
+    });
+
+  return [...products, ...categories].slice(0, 7);
 }
 
+// ============================================================
+// 4. POPULAR SEARCHES
+// ============================================================
+
+/**
+ * Return trending searches.
+ *
+ * If there isn't enough analytics data, fall back
+ * to category names.
+ */
 export async function getPopularSearches(): Promise<string[]> {
   try {
     const trending = await getTrendingSearches(8);
-    if (trending.length >= 3) {
-      return trending.map((t) => t.query);
+
+    const popularQueries = trending
+      .map((item) => item.query)
+      .filter(
+        (value) =>
+          typeof value === "string" &&
+          value.trim().length > 0
+      );
+
+    if (popularQueries.length >= 3) {
+      return popularQueries.slice(0, 8);
     }
-  } catch {
-    // fall through to category fallback
+  } catch (error) {
+    reportSearchError("getPopularSearches.trending", error);
   }
 
-  const snap = await getDocs(collection(db, CATEGORIES_COLLECTION)).catch(
-    () => ({ docs: [] as QueryDocumentSnapshot<DocumentData>[] })
-  );
+  try {
+    const categoryQuery = query(
+      collection(db, CATEGORIES_COLLECTION),
+      limit(30)
+    );
 
-  return snap.docs
-    .map((d) => d.data().name as string)
-    .filter(Boolean)
-    .slice(0, 8);
+    const snapshot = await getDocs(categoryQuery);
+
+    return snapshot.docs
+      .map((document) =>
+        String(document.data().name ?? "").trim()
+      )
+      .filter(Boolean)
+      .slice(0, 8);
+  } catch (error) {
+    reportSearchError("getPopularSearches.categories", error);
+    return [];
+  }
 }
 
+// ============================================================
+// 5. RECENT SEARCHES
+// ============================================================
+
+/**
+ * Safely retrieve recent searches from localStorage.
+ *
+ * Browser-only access is guarded for SSR compatibility.
+ */
 export function getRecentSearches(): string[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
   try {
-    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    const raw = window.localStorage.getItem(
+      RECENT_SEARCHES_KEY
+    );
+
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_SEARCHES) : [];
+
+    const parsed: unknown = JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed
+      .filter(
+        (item): item is string =>
+          typeof item === "string" &&
+          item.trim().length > 0
+      )
+      .slice(0, MAX_RECENT_SEARCHES);
   } catch {
     return [];
   }
 }
 
-export function saveRecentSearch(rawQuery: string): void {
-  const q = rawQuery.trim();
-  if (!q) return;
+/**
+ * Save a recent search.
+ *
+ * New searches appear first.
+ * Duplicate searches are removed case-insensitively.
+ */
+export function saveRecentSearch(
+  rawQuery: string
+): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  const value = rawQuery
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, MAX_QUERY_LENGTH);
+
+  if (normalizeSearchQuery(value).length < MIN_QUERY_LENGTH) {
+    return;
+  }
+
   try {
     const existing = getRecentSearches();
-    const filtered = existing.filter(
-      (s) => s.toLowerCase() !== q.toLowerCase()
+
+    const updated = [
+      value,
+
+      ...existing.filter(
+        (item) =>
+          normalizeSearchQuery(item) !==
+          normalizeSearchQuery(value)
+      ),
+    ].slice(0, MAX_RECENT_SEARCHES);
+
+    window.localStorage.setItem(
+      RECENT_SEARCHES_KEY,
+      JSON.stringify(updated)
     );
-    const updated = [q, ...filtered].slice(0, MAX_RECENT_SEARCHES);
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(updated));
   } catch {
-    // ignore localStorage errors in restricted environments
+    // Recent searches must never interrupt shopping.
   }
 }
 
+/**
+ * Clear stored recent searches.
+ */
 export function clearRecentSearchesStorage(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
   try {
-    localStorage.removeItem(RECENT_SEARCHES_KEY);
+    window.localStorage.removeItem(
+      RECENT_SEARCHES_KEY
+    );
   } catch {
-    // ignore
+    // Ignore restricted storage environments.
   }
 }
 
-// ── Levenshtein distance — pure TypeScript, no libraries ──────────────────────
-export function levenshteinDistance(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, (_, i) =>
-    Array.from({ length: n + 1 }, (__, j) => (i === 0 ? j : j === 0 ? i : 0))
+// ============================================================
+// 6. LEVENSHTEIN DISTANCE
+// ============================================================
+
+/**
+ * Calculate the edit distance between two strings.
+ *
+ * Uses O(min(m,n)) memory instead of a full matrix.
+ */
+export function levenshteinDistance(
+  a: string,
+  b: string
+): number {
+  if (a === b) return 0;
+
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+
+  // Keep the shorter string in the working array.
+  if (a.length < b.length) {
+    [a, b] = [b, a];
+  }
+
+  let previous = Array.from(
+    { length: b.length + 1 },
+    (_, index) => index
   );
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (a[i - 1] === b[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1];
-      } else {
-        dp[i][j] = 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
-      }
+
+  let current = new Array<number>(
+    b.length + 1
+  );
+
+  for (let i = 1; i <= a.length; i++) {
+    current[0] = i;
+
+    for (let j = 1; j <= b.length; j++) {
+      const cost =
+        a[i - 1] === b[j - 1] ? 0 : 1;
+
+      current[j] = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + cost
+      );
     }
+
+    [previous, current] = [
+      current,
+      previous,
+    ];
   }
-  return dp[m][n];
+
+  return previous[b.length];
 }
 
-// ── Smart No-Results Fallback ─────────────────────────────────────────────────
-export async function getSmartSuggestions(failedQuery: string): Promise<SmartSuggestion> {
-  const q = failedQuery.toLowerCase().trim();
-  const words = q.split(/\s+/).filter((w) => w.length > 0);
-  const anchorVariants = words[0] ? buildWordVariants(words[0]) : [];
+// ============================================================
+// 7. SMART NO-RESULT SUGGESTIONS
+// ============================================================
 
-  const [trending, relatedSnap, categoriesSnap] = await Promise.allSettled([
-    getTrendingSearches(5),
-    anchorVariants.length > 0
-      ? getDocs(
-          query(
-            collection(db, SEARCH_INDEX_COLLECTION),
-            where("nameTokens", "array-contains-any", anchorVariants),
-            where("active", "==", true),
-            orderBy("searchScore", "desc"),
-            limit(8)
-          )
-        )
-      : Promise.resolve({ docs: [] as QueryDocumentSnapshot<DocumentData>[] }),
-    getDocs(collection(db, CATEGORIES_COLLECTION)),
-  ]);
+/**
+ * Get related products, related categories,
+ * trending searches and possible query corrections.
+ *
+ * Used when a customer's search returns no results.
+ */
+export async function getSmartSuggestions(
+  failedQuery: string
+): Promise<SmartSuggestion> {
+  const queryLower = normalizeSearchQuery(failedQuery);
+
+  const words = getQueryWords(queryLower);
+
+  if (!queryLower) {
+    return {
+      relatedProducts: [],
+      relatedCategories: [],
+      trendingNow: [],
+    };
+  }
+
+  const anchorWord = getLongestWord(words);
+
+  const anchorVariants = buildWordVariants(
+    anchorWord
+  );
+
+  const productQuery = anchorVariants.length
+    ? query(
+        collection(db, SEARCH_INDEX_COLLECTION),
+
+        where(
+          "nameTokens",
+          "array-contains-any",
+          anchorVariants
+        ),
+
+        where("active", "==", true),
+
+        orderBy("searchScore", "desc"),
+
+        limit(MAX_SMART_RESULTS)
+      )
+    : null;
+
+  const categoryQuery = query(
+    collection(db, CATEGORIES_COLLECTION),
+    limit(MAX_CATEGORY_RESULTS)
+  );
+
+  const [trendingResult, productsResult, categoriesResult] =
+    await Promise.allSettled([
+      getTrendingSearches(8),
+
+      productQuery
+        ? getDocs(productQuery)
+        : Promise.resolve(null),
+
+      getDocs(categoryQuery),
+    ]);
+
+  // ----------------------------------------------------------
+  // Trending searches
+  // ----------------------------------------------------------
 
   const trendingNow =
-    trending.status === "fulfilled"
-      ? trending.value.map((t) => t.query)
+    trendingResult.status === "fulfilled"
+      ? trendingResult.value
+          .map((item) => item.query)
+          .filter(Boolean)
       : [];
 
-  const relatedProducts: SearchResult[] =
-    relatedSnap.status === "fulfilled"
-      ? (relatedSnap.value as { docs: QueryDocumentSnapshot<DocumentData>[] }).docs.map((d) => {
-          const data = d.data() as RawIndexEntry;
-          return {
-            productId: data.productId,
-            name: data.name,
-            slug: data.slug,
-            price: data.price,
-            primaryImage: data.primaryImage,
-            categoryName: data.categoryName,
-            categorySlug: data.categorySlug,
-            rating: data.rating,
-            reviewCount: data.reviewCount,
-            labels: data.labels,
-            inStock: data.inStock,
-            relevanceScore: data.searchScore,
-          };
-        })
-      : [];
+  // ----------------------------------------------------------
+  // Related products
+  // ----------------------------------------------------------
 
-  const relatedCategories: Array<{ id: string; name: string; slug: string }> = [];
-  if (categoriesSnap.status === "fulfilled") {
-    for (const d of (categoriesSnap.value as { docs: QueryDocumentSnapshot<DocumentData>[] }).docs) {
-      const data = d.data();
-      const catName: string = (data.name ?? "").toLowerCase();
-      if (words.some((w) => catName.includes(w))) {
-        relatedCategories.push({
-          id: d.id,
-          name: data.name as string,
-          slug: data.slug as string,
-        });
-      }
+  const relatedProducts: SearchResult[] = [];
+
+  if (
+    productsResult.status === "fulfilled" &&
+    productsResult.value
+  ) {
+    const scoredProducts: ScoredProduct[] = [];
+
+    for (const document of productsResult.value.docs) {
+      const data = document.data();
+
+      if (!isValidIndexEntry(data)) continue;
+
+      const result = toSearchResult(
+        data,
+        queryLower,
+        words
+      );
+
+      scoredProducts.push({
+        result,
+        score: result.relevanceScore,
+      });
+    }
+
+    scoredProducts.sort(
+      (a, b) => b.score - a.score
+    );
+
+    relatedProducts.push(
+      ...scoredProducts
+        .slice(0, 5)
+        .map((item) => item.result)
+    );
+  }
+
+  // ----------------------------------------------------------
+  // Related categories
+  // ----------------------------------------------------------
+
+  const relatedCategories: SmartSuggestion["relatedCategories"] = [];
+
+  if (categoriesResult.status === "fulfilled") {
+    for (const document of categoriesResult.value.docs) {
+      const data = document.data();
+
+      const name = normalizeSearchQuery(
+        String(data.name ?? "")
+      );
+
+      const isRelated =
+        words.length > 0 &&
+        words.some((word) => name.includes(word));
+
+      if (!isRelated) continue;
+
+      relatedCategories.push({
+        id: document.id,
+        name: String(data.name ?? ""),
+        slug: String(data.slug ?? ""),
+      });
+
+      if (relatedCategories.length >= 5) break;
     }
   }
+
+  // ----------------------------------------------------------
+  // Typo correction
+  // ----------------------------------------------------------
 
   let correctedQuery: string | undefined;
-  for (const t of trendingNow) {
-    const dist = levenshteinDistance(q, t);
-    if (dist <= 2 && dist > 0) {
-      correctedQuery = t;
-      break;
+
+  let bestDistance = Infinity;
+
+  for (const trendingQuery of trendingNow) {
+    const candidate = normalizeSearchQuery(
+      trendingQuery
+    );
+
+    if (
+      !candidate ||
+      candidate === queryLower
+    ) {
+      continue;
+    }
+
+    // Avoid comparing completely unrelated phrases.
+    if (
+      Math.abs(candidate.length - queryLower.length) > 2
+    ) {
+      continue;
+    }
+
+    const distance = levenshteinDistance(
+      queryLower,
+      candidate
+    );
+
+    const allowedDistance =
+      queryLower.length <= 5 ? 1 : 2;
+
+    if (
+      distance > 0 &&
+      distance <= allowedDistance &&
+      distance < bestDistance
+    ) {
+      bestDistance = distance;
+      correctedQuery = trendingQuery;
     }
   }
 
-  return { correctedQuery, relatedProducts, relatedCategories, trendingNow };
+  return {
+    correctedQuery,
+    relatedProducts,
+    relatedCategories,
+    trendingNow,
+  };
+}
+
+// ============================================================
+// ERROR HANDLING
+// ============================================================
+
+function reportSearchError(
+  operation: string,
+  error: unknown
+): void {
+  if (import.meta.env.DEV) {
+    console.error(
+      `[PakCart Search] ${operation} failed:`,
+      error
+    );
+  }
 }
